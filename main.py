@@ -4,13 +4,14 @@ from tkinter import ttk, filedialog
 import threading
 import copy
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 import subprocess
 import os
 import shutil
 import socket
+from typing import ClassVar
 
 def get_local_ip():
     try:
@@ -38,13 +39,24 @@ def check_pstopdf():
 
 @dataclass
 class PrintJobData:
+
     type Id = int
-    id: Id
+
+    _current_id_lock: ClassVar[threading.RLock] = threading.RLock()
+    _current_id: ClassVar[Id] = 0
+
+    @classmethod
+    def generateId(cls) -> Id:
+        with cls._current_id_lock:
+            cls._current_id += 1
+            return cls._current_id
+
     inputPath: Path
     outputPath: Path
     created_at: datetime
     size: int
     data: bytes
+    id: Id = field(default_factory=lambda: PrintJobData.generateId(), init=True)
 
 type PrintJobDatas = dict[
     int,
@@ -194,12 +206,22 @@ class PrintJobDataQueue:
                     print(f"Error: failed to get the 1st print job")
                     continue
 
+                printJobData.inputPath.parent.mkdir(
+                    parents=True,
+                    exist_ok=True
+                )
+
+                printJobData.outputPath.parent.mkdir(
+                    parents=True,
+                    exist_ok=True
+                )
+
                 result = subprocess.run(
                     [
-                        self._pstopdfPath,
-                        printJobData.inputPath,
+                        str(self._pstopdfPath),
+                        str(printJobData.inputPath),
                         "-o",
-                        printJobData.outputPath
+                        str(printJobData.outputPath)
                     ],
                     capture_output=True,
                     text=True,
@@ -225,6 +247,7 @@ class PrintJobDataQueue:
                         if self._currentPrintJobId == printJobData.id:
                             self._currentPrintJobId = None
                     self.removePrintJobDataById(printJobData.id)
+                    printJobData.inputPath.unlink(missing_ok=True)
 
 HOST = "0.0.0.0"
 PORT = 9100
@@ -258,6 +281,11 @@ def main() -> None:
     style: ttk.Style = ttk.Style(root)
     style.theme_use("clam")
 
+    selected_pdf_directory = tk.StringVar(
+        master=root,
+        value=str(DEFAULT_PDF_DIR)
+    )
+
     main_frame: ttk.Frame = ttk.Frame(root, padding=20)
     main_frame.pack(fill="both", expand=True)
 
@@ -272,9 +300,9 @@ def main() -> None:
         text="Selected pdf output directory:"
     )
     selected_pdf_directory_label_title.pack()
-    selected_pdf_directory_label: ttk.Label = ttk.Label(
+    selected_pdf_directory_label = ttk.Label(
         master=main_frame,
-        text=str(DEFAULT_PDF_DIR)
+        textvariable=selected_pdf_directory
     )
     selected_pdf_directory_label.pack()
 
@@ -283,7 +311,7 @@ def main() -> None:
             title="Choose PDF directory"
         )
         if directory:
-            selected_pdf_directory_label.config(text=directory)
+            selected_pdf_directory.set(directory)
 
     choose_pdf_directory_button = ttk.Button(
         master=main_frame,
@@ -372,15 +400,19 @@ def main() -> None:
                     iid=item_id,
                     values=values
                 )
+        root.after(
+            func=updatePrintJobDataViews,
+            ms=750
+        )
 
     root.after(
         func=updatePrintJobDataViews,
-        ms=1000
+        ms=0
     )
 
     def _serverWorker() -> None:
 
-        save_dir_str = selected_pdf_directory_label.get()
+        save_dir_str = selected_pdf_directory.get()
 
         save_dir: Path = Path(save_dir_str)
 
@@ -405,10 +437,9 @@ def main() -> None:
         print("        PYTHON PRINT SERVER")
         print("=" * 45)
 
-        print(f"\nAddress       : {get_local_ip()}")
+        print(f"Address         : {get_local_ip()}")
         print(f"Protocol        : HP Jetdirect - Socket")
         print(f"Printer port    : {PORT}")
-        print(f"Saving files to : {save_dir}")
         print(f"PDF conversion  : {'Available' if pstopdf_path else 'Unavailable'}")
 
         print("\nWaiting for print jobs...")
@@ -419,9 +450,10 @@ def main() -> None:
             conn, address = server.accept()
 
             with conn:
+
                 print(f"\nPrint job received from {address}")
 
-                data = b""
+                data: bytes = b""
 
                 while True:
                     chunk = conn.recv(65536)
@@ -429,20 +461,24 @@ def main() -> None:
                         break
                     data += chunk
                 if not data:
+                    print("Received an empty print job.")
                     continue
-                def addPrintJob():
-                    printJobDataQueue.addJobtoQueue(
-                        PrintJobData(
-                            id=1,
-                            inputPath=Path(),
-                            outputPath=Path(),
-                            created_at=
-                        )
-                    )
-                root.after(
-                    func=addPrintJob,
-                    ms=0
+
+                printJobId = PrintJobData.generateId()
+
+                printJobData = PrintJobData(
+                    inputPath=Path(SCRIPT_DIR / "temp" / f"print_{printJobId}.ps"),
+                    outputPath=Path(Path(selected_pdf_directory_label.cget("text")) / f"print_{printJobId}.pdf"),
+                    created_at=datetime.now(),
+                    data=data
                 )
+
+                success: bool = printJobDataQueue.addPrintJobData(printJobData=printJobData)
+
+                if success:
+                    print(f"Successfully printed print job '{str(printJobData.id)}' from '{str(printJobData.inputPath)}' to '{printJobData.outputPath}'")
+                else:
+                    print(f"Failed printed print job '{str(printJobData.id)}' from '{str(printJobData.inputPath)}' to '{printJobData.outputPath}'")
 
     _serverThread = threading.Thread(
         target=_serverWorker

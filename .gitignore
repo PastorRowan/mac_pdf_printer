@@ -1,0 +1,10 @@
+
+# Ignore print output directory
+/prints/
+
+# Ignore temp direcories
+/temp/
+
+# Ignore print files
+*.ps
+*.pdf
